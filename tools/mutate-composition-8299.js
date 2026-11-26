@@ -116,6 +116,41 @@ const MUTANTS = [
     from: `        if ((levelMask >> level) & 1 == 0) revert KYA_LevelNotDeclared(schemeId, level);`,
     to: `        // MUTANT M12: level-declared guard deleted`,
   },
+  {
+    id: "M13",
+    what: "consume-once check deleted (a revoked assertion is restored by resubmitting the same signed attestation)",
+    expect: "L1",
+    from: `        if (consumed[digest]) revert AttestationAlreadyConsumed(digest);`,
+    to: `        // MUTANT M13: consume-once check deleted`,
+  },
+  {
+    id: "M14",
+    what: "consume-once mark deleted (the check reads a flag nothing ever sets)",
+    expect: "L1",
+    from: `        consumed[digest] = true;`,
+    to: `        // MUTANT M14: consume-once mark deleted`,
+  },
+  {
+    id: "M15",
+    what: "zero-expiry refusal deleted (the caller can issue an assertion that never expires)",
+    expect: "L3",
+    from: `        if (expiresAt == 0 || expiresAt > latest) revert ExpiryOutOfBounds(expiresAt, latest);`,
+    to: `        if (expiresAt > latest) revert ExpiryOutOfBounds(expiresAt, latest); // MUTANT M15: zero allowed`,
+  },
+  {
+    id: "M16",
+    what: "upper expiry bound deleted (the caller can outlive the evidence by any amount)",
+    expect: "L4",
+    from: `        if (expiresAt == 0 || expiresAt > latest) revert ExpiryOutOfBounds(expiresAt, latest);`,
+    to: `        if (expiresAt == 0) revert ExpiryOutOfBounds(expiresAt, latest); // MUTANT M16: no upper bound`,
+  },
+  {
+    id: "M17",
+    what: "zero-maxValidity check deleted (an adapter that can never issue is constructible)",
+    expect: "C9",
+    from: `        if (maxValidity_ == 0) revert InvalidMaxValidity();`,
+    to: `        // MUTANT M17: zero-maxValidity check deleted`,
+  },
 ];
 
 function run() {
@@ -130,7 +165,7 @@ function run() {
   } catch (e) {
     out = String(e.stdout || "");
   }
-  const failed = [...out.matchAll(/✗ (C\d+|R)\b/g)].map((m) => m[1]);
+  const failed = [...out.matchAll(/✗ (C\d+|L\d+|R)\b/g)].map((m) => m[1]);
   return { compiled: true, failed, out };
 }
 

@@ -100,6 +100,17 @@ contract WyriweAttestation8299Adapter {
     uint256 public immutable subjectChainId;
     address public immutable identityRegistry;
 
+    /// @dev The longest an assertion from this adapter may outlive the attestation it rests on,
+    ///      counted from the attestation's own `timestamp`. Pinned per instance: the scheme decides
+    ///      how long a provenance commitment stays a current conclusion, the relayer does not.
+    uint64 public immutable maxValidity;
+
+    /// @dev EIP-712 digests of attestations already turned into an assertion. Consume-once: the
+    ///      same signed attestation can back at most one assertion, ever, so revoking that
+    ///      assertion is final for that evidence. Reissuing needs a NEW attestation, which only
+    ///      the attestor can sign. Same discipline as the registry's proof nullifiers.
+    mapping(bytes32 => bool) public consumed;
+
     /// @notice The signature did not recover to the attestor this adapter pins. Also the resting
     ///         place of a signature with a bad `v` or a garbage (r,s): it recovers to the zero or
     ///         a wrong address, which is not the attestor.
@@ -120,6 +131,14 @@ contract WyriweAttestation8299Adapter {
     /// @notice The level this adapter would issue is 0, or is not declared in the scheme's
     ///         committed mask. Keyed off the SAME `resultDomain` value the registry enforces.
     error LevelNotDeclared(bytes32 schemeId, uint256 levelMask, uint8 level);
+    /// @notice This signed attestation already backs an assertion (active, expired or revoked).
+    ///         Resubmitting it cannot restore or duplicate a conclusion.
+    error AttestationAlreadyConsumed(bytes32 digest);
+    /// @notice `expiresAt` is 0 (never) or later than `att.timestamp + maxValidity`. The caller
+    ///         does not choose how long the evidence stays current.
+    error ExpiryOutOfBounds(uint64 expiresAt, uint256 latestAllowed);
+    /// @notice Constructed with a zero maximum validity, which would make every issue fail.
+    error InvalidMaxValidity();
 
     event AssertionIssuedFromAttestation(
         bytes32 indexed assertionId,
@@ -135,12 +154,14 @@ contract WyriweAttestation8299Adapter {
         uint8 issuedLevel_,
         address attestor_,
         uint256 subjectChainId_,
-        address identityRegistry_
+        address identityRegistry_,
+        uint64 maxValidity_
     ) {
         // The attestor is the one key this adapter trusts; the zero address would make any
         // signature that recovers to zero (an invalid one) pass the attestor check, so it is
         // refused here rather than relying on every call to notice.
         if (attestor_ == address(0)) revert InvalidAttestor();
+        if (maxValidity_ == 0) revert InvalidMaxValidity();
 
         kya = IKYARegistry(kya_);
         schemeId = schemeId_;
@@ -148,6 +169,7 @@ contract WyriweAttestation8299Adapter {
         attestor = attestor_;
         subjectChainId = subjectChainId_;
         identityRegistry = identityRegistry_;
+        maxValidity = maxValidity_;
 
         // The level is the scheme's: ordered-level kind, the issued level declared in the committed
         // mask, and never level 0 (a provenance-committed conclusion is positive). Read from the one
@@ -225,7 +247,8 @@ contract WyriweAttestation8299Adapter {
         uint64 expiresAt,
         string calldata evidenceURI
     ) external returns (bytes32 assertionId) {
-        address signer = _recover(_digest(att), signature);
+        bytes32 digest = _digest(att);
+        address signer = _recover(digest, signature);
         if (signer != attestor) revert BadAttestor(signer, attestor);
 
         // The attestation must be about the agent the subject names, on the registry this adapter
@@ -233,6 +256,16 @@ contract WyriweAttestation8299Adapter {
         bytes32 subjectAgentId = _subjectAgentId(subject);
         if (att.agentId != subjectAgentId) revert SubjectMismatch(att.agentId, subjectAgentId);
         if (att.registry != identityRegistry) revert UnsupportedSubject();
+
+        // Bounded lifetime: never "no expiry", never longer than the scheme's validity counted
+        // from when the attestation was made. A stale attestation therefore cannot be issued at
+        // all, because its latest allowed expiry is already past and the registry refuses it.
+        _checkExpiry(expiresAt, att.timestamp);
+        // Consume-once, last of the checks so every other refusal reports its own reason, and
+        // marked before the external call. A replay of an attestation whose assertion was revoked
+        // must not bring the conclusion back; a reverted attempt consumes nothing.
+        if (consumed[digest]) revert AttestationAlreadyConsumed(digest);
+        consumed[digest] = true;
 
         // The two hashes are each built in their own frame (the helpers below), then held as two
         // locals across the seven-argument `attest` call — the ERC-8294 adapter holds four the same
@@ -243,6 +276,11 @@ contract WyriweAttestation8299Adapter {
         bytes32 evidenceHash = _evidenceHash(att, signer);
         assertionId = kya.attest(subject, schemeId, issuedLevel, claimDigest, expiresAt, evidenceURI, evidenceHash);
         emit AssertionIssuedFromAttestation(assertionId, att.inputHash, attestor, att.agentId, issuedLevel);
+    }
+
+    function _checkExpiry(uint64 expiresAt, uint256 attTimestamp) private view {
+        uint256 latest = attTimestamp + maxValidity;
+        if (expiresAt == 0 || expiresAt > latest) revert ExpiryOutOfBounds(expiresAt, latest);
     }
 
     /// @dev claimDigest over the attestation's binding hashes (ERC-8299 §3). Each is a 256-bit

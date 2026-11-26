@@ -34,6 +34,12 @@
 //       both keyed off `resultDomain`'s one committed value
 //   R   the attestation is bound to THIS chain's EIP-712 domain: one signed for another chainId
 //       does not verify (ERC-8299 §4 replay protection)
+//   L1  lifecycle (review by pipavlo82 on PR #3): issue, revoke, resubmit the same signed
+//       attestation -> refused, level stays 0. A revocation is final for that evidence
+//   L2  resubmitting while the first assertion is still active -> refused (no duplicate)
+//   L3  expiresAt = 0 ("never") is refused: the caller does not choose the lifetime
+//   L4  expiry is bounded by att.timestamp + maxValidity: bound + 1 refuses, the bound issues
+//   L5  a stale attestation (older than maxValidity) cannot be issued at all
 //
 // Every case is mutation-checked by tools/mutate-composition-8299.js: each guard is deleted in
 // turn and the case that claims to cover it must be the one that fails.
@@ -120,7 +126,8 @@ async function test(name, fn) {
   ]);
   const schemeId = reg.logs.find((l) => l.name === "SchemeRegistered").args.schemeId;
 
-  const ctorArgs = (sid, level) => [kya.addr, sid, level, attestor.address, CHAIN_ID, identity.addr];
+  const MAX_VALIDITY = 90n * 24n * 3600n;
+  const ctorArgs = (sid, level) => [kya.addr, sid, level, attestor.address, CHAIN_ID, identity.addr, MAX_VALIDITY];
   const adapter = await h.deploy("WyriweAttestation8299Adapter", ctorArgs(schemeId, ISSUED_LEVEL));
 
   const AGENT = (await identity.send("register", ["ipfs://agent-a.json"], "agentOwner")).result;
@@ -140,7 +147,7 @@ async function test(name, fn) {
       sanitizationPipelineHash: ethers.id("sanitization-pipeline"),
       inputHash: ethers.id("sanitized-input"),
       outputHash: ethers.id("model-output"),
-      timestamp: 1_700_000_000n,
+      timestamp: h.timestamp,
       ...overrides,
     };
     const signature = await wallet.signTypedData(domain, TYPES, att);
@@ -287,7 +294,8 @@ async function test(name, fn) {
     await deployFails(ctorArgs(schemeId, 0), "LevelNotDeclared");          // level 0 is the failure level, never issued
     await deployFails(ctorArgs(schemeId, 2), "LevelNotDeclared");          // level 2 not in the {0,1} mask
     // the attestor cannot be the zero address — it would accept any signature that recovers to zero
-    await deployFails([kya.addr, schemeId, ISSUED_LEVEL, ethers.ZeroAddress, CHAIN_ID, identity.addr], "InvalidAttestor");
+    await deployFails([kya.addr, schemeId, ISSUED_LEVEL, ethers.ZeroAddress, CHAIN_ID, identity.addr, MAX_VALIDITY], "InvalidAttestor");
+    await deployFails([kya.addr, schemeId, ISSUED_LEVEL, attestor.address, CHAIN_ID, identity.addr, 0n], "InvalidMaxValidity"); // every issue would fail
     // a categorical scheme has no ordered level to record
     const { result: cat } = await schemes.send("registerScheme", [
       SI("ipfs://cat", ethers.id("cat8299"), 0, 0, ethers.ZeroAddress, ethers.ZeroHash, 1 /* CATEGORICAL */, 0b1110n),
@@ -348,6 +356,51 @@ async function test(name, fn) {
       adapter.send("issueFromAttestation", [subj, att, signature, expires, "ipfs://e"], "relayer"),
       "BadAttestor"
     );
+  });
+
+  // --- L1-L5 lifecycle (Pavlo's review, PR #3, 25 Nov) ------------------------
+  // A signed attestation backs at most one assertion, ever, and the caller does not choose how
+  // long that assertion lives. Each case isolates one guard; each guard has its own mutant.
+  const lsubj = subject8004(CHAIN_ID, identity.addr, FRESH_AGENT);
+  const lifecycleAtt = (tag, overrides = {}) => attestation(FRESH_AGENT, { inputHash: ethers.id(`lifecycle-${tag}`), ...overrides });
+  const issuedId = (r) => r.logs.find((l) => l.name === "AssertionIssuedFromAttestation").args.assertionId;
+  const level = async () => Number((await kya.call("resolve", [lsubj, schemeId, [adapter.addr]]))[0]);
+
+  await test("L1 Pavlo's sequence: issue, revoke, resubmit the same signed attestation -> refused, level stays 0", async () => {
+    const { att, signature } = await lifecycleAtt("l1");
+    const id = issuedId(await adapter.send("issueFromAttestation", [lsubj, att, signature, expires, "ipfs://l1"], "relayer"));
+    assert.equal(await level(), ISSUED_LEVEL);
+    await kya.send("revoke", [id, 1], "deployer");
+    assert.equal(await level(), 0, "revoked -> level 0");
+    await expectRevert(adapter.send("issueFromAttestation", [lsubj, att, signature, expires, "ipfs://l1b"], "relayer"), "AttestationAlreadyConsumed");
+    assert.equal(await level(), 0, "the revocation is final for this evidence");
+  });
+
+  await test("L2 resubmitting while the first assertion is still active -> refused (no duplicate assertion)", async () => {
+    const { att, signature } = await lifecycleAtt("l2");
+    await adapter.send("issueFromAttestation", [lsubj, att, signature, expires, "ipfs://l2"], "relayer");
+    await expectRevert(adapter.send("issueFromAttestation", [lsubj, att, signature, expires, "ipfs://l2b"], "stranger"), "AttestationAlreadyConsumed");
+  });
+
+  await test("L3 expiresAt = 0 (never expires) is refused; the caller does not choose the lifetime", async () => {
+    const { att, signature } = await lifecycleAtt("l3");
+    await expectRevert(adapter.send("issueFromAttestation", [lsubj, att, signature, 0n, "ipfs://l3"], "relayer"), "ExpiryOutOfBounds");
+  });
+
+  await test("L4 expiry is bounded by att.timestamp + maxValidity: one second past refuses, exactly at the bound issues", async () => {
+    const { att, signature } = await lifecycleAtt("l4");
+    const bound = att.timestamp + MAX_VALIDITY;
+    await expectRevert(adapter.send("issueFromAttestation", [lsubj, att, signature, bound + 1n, "ipfs://l4"], "relayer"), "ExpiryOutOfBounds");
+    const r = await adapter.send("issueFromAttestation", [lsubj, att, signature, bound, "ipfs://l4b"], "relayer");
+    const a = await kya.call("getAssertion", [issuedId(r)]);
+    assert.equal(BigInt(a.expiresAt), bound, "the boundary value is admitted and recorded");
+  });
+
+  await test("L5 a stale attestation (older than maxValidity) cannot be issued at all", async () => {
+    const { att, signature } = await lifecycleAtt("l5", { timestamp: h.timestamp - MAX_VALIDITY - 1n });
+    const latest = att.timestamp + MAX_VALIDITY; // already in the past
+    await expectRevert(adapter.send("issueFromAttestation", [lsubj, att, signature, expires, "ipfs://l5"], "relayer"), "ExpiryOutOfBounds");
+    await expectRevert(adapter.send("issueFromAttestation", [lsubj, att, signature, latest, "ipfs://l5b"], "relayer"), "KYA_Expired");
   });
 
   console.log(`\n${passed} passed\n`);
