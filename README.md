@@ -1,8 +1,8 @@
-# Know-Your-Agent (KYA) Framework — ERC draft
+# Know-Your-Agent (KYA) Framework — ERC-8419
 
 A scheme-agnostic registry and handshake standard for recording, resolving and presenting **trust assertions about AI agents**, with a **zero-knowledge (ZK-KYA) profile** and a normative **ERC-8004 binding**.
 
-> Status: Draft · **ERC-8419** (number assigned 2026-09-20 in ethereum/ERCs PR #2012) · discussion thread: https://ethereum-magicians.org/t/erc-8419-know-your-agent-kya-framework/29735
+> Status: **Draft, merged into ethereum/ERCs on 2026-11-25** (PR #2012) · canonical text: https://eips.ethereum.org/EIPS/eip-8419 · discussion thread: https://ethereum-magicians.org/t/erc-8419-know-your-agent-kya-framework/29735 · `ERCS/erc-kya.md` in this repository is kept byte-identical to the published `ERCS/erc-8419.md`.
 
 ## What it is — in one paragraph
 
@@ -75,7 +75,7 @@ The deployment binds to the **official ERC-8004 IdentityRegistry on Sepolia** (`
 
 Revision 6 (2026-10-22, fourth review round, "Response Map": `configureScheme` refuses a `responseMap` whose first entry is non-zero or that is not non-decreasing) redeploys **only the bridge**; the four registries are the revision-5 instances (2026-10-11) and the Groth16 verifier and adapter the revision-4 instances. Full records with every tx hash: [`deployments/sepolia.json`](deployments/sepolia.json) and [`deployments/sepolia-examples.json`](deployments/sepolia-examples.json). Earlier deployments are kept for the record (`sepolia-r1.json` … `sepolia-r5.json`, the withdrawn `sepolia-r4-draft.json`, and their `-examples` files) and **must not be relied on**; in particular earlier bridges' records in the Validation Registry are not part of the current query path.
 
-> **Key note.** The private key of the revision 1–5 deployer `0x65ab82feC38c3A5F2A5b0bd96cB3255E7A45ae42` was lost with the sandbox that held it. The revision-5 bridge `0xdc39aaE1…B850`, the controller role of the two example schemes and demo agent 10387 can no longer be operated; the schemes themselves remain usable by any issuer (their semantics are immutable). The revision-6 bridge is owned by a new session-held key and its example uses a freshly registered demo agent.
+> **Key note.** The private key of the revision 1–5 deployer `0x65ab82feC38c3A5F2A5b0bd96cB3255E7A45ae42` was lost with the sandbox that held it. The revision-5 bridge `0xdc39aaE1…B850`, the controller role of the two example schemes and demo agent 10387 can no longer be operated; the schemes themselves remain usable by any issuer (their semantics are immutable). The revision-6 bridge was owned by a new session-held key and its example uses a freshly registered demo agent; that key was in turn lost with its sandbox (2026-11), so the revision-6 bridge's owner functions (`configureScheme`) can no longer be exercised either — its recorded example and the on-chain state stand, and a future revision that needs a configurable bridge will redeploy it under a persistently held key.
 
 | contract | address | block |
 |---|---|---|
@@ -117,15 +117,16 @@ Ownership: the revision-6 bridge owner is a session-held throwaway key; the cont
 - **ERC-8143 Smart Credential Resolution** — a single-function credential fetch interface that mentions KYA and ZKPs; this ERC provides the scheme/level/admission/revocation semantics it lacks and can expose an 8143-style view (`getCredential("kya:"+schemeId)`).
 - **EAS and similar attestation services** — can serve as a storage layer beneath a KYA Registry; this ERC defines the agent-KYA semantic layer, not another generic attestation primitive.
 - **ERC-8294 Validation Network for ERC-8004** — composes through the ordinary ATTESTED path: an adapter reads a completed network run and calls `attest()`, so the adapter is the recorded issuer; an operational failure (pending, failed, below quorum) is refused rather than recorded as level 0; the response → level ladder is the scheme's, checked against `resultDomain`. Reference adapter under `contracts/adapters/`, vectors in `test/composition-8294.test.js`.
-- **Token-bound skill / task standards (ERC-8338, ERC-8414)** — informative use cases: skill sellers and task fulfillers present KYA assertions; task descriptors reference a `policyId`.
+- **ERC-8338 (Token-Bound Executable Skills) and ERC-8414 (Token-Bound Task Tenders)** — both merged as drafts; informative use cases: skill sellers and task fulfillers present KYA assertions; task descriptors reference a `policyId`.
 
-## Filing as an ethereum/ERCs PR
+## Updating the published ERC
 
-`tools/prepare-pr.sh <path-to-ERCs-fork> <number>` copies `ERCS/erc-kya.md` to `ERCS/erc-<number>.md`, `assets/erc-kya/` to `assets/erc-<number>/`, (the sources already carry the assigned number 8419; the script is kept for renumbering if ever needed). Work on a fresh branch (`add-erc-kya`) cut from the latest `upstream/master`; never commit to `master`.
+ERC-8419 is merged; changes go in as update pull requests against `ethereum/ERCs` (title `Update ERC-8419: …`), which the repository bot merges automatically for a Draft once the author approves and CI passes. `tools/prepare-pr.sh <path-to-ERCs-fork> 8419` still produces the exact file set (`ERCS/erc-8419.md`, `assets/erc-8419/` without `mocks/` and `adapters/`), so a diff of its output against `upstream/master` is the change to file. Edit `ERCS/erc-kya.md` here first, then file; the two texts must stay identical.
 
 ## Contributors
 
-- ERC-8294 → KYA composition adapter, its test vectors and the mutation harness: TMerlini (GitHub `Echo-Merlini`), co-author of ERC-8294, via kya-standard pull request #1; reworked on merge to bind the adapter to one scheme and take the response ladder from the scheme's committed result domain.
+- ERC-8294 → KYA composition adapter, its test vectors and the mutation harness: TMerlini (GitHub `Echo-Merlini`), co-author of ERC-8294, via kya-standard pull request #1; reworked on merge to bind the adapter to one scheme and take the response ladder from the scheme's committed result domain. The composition case C10 and mutant M13 (`0b1011` gap scheme): pull request #2.
+- Review-round coordination, Magicians thread replies and the ERC's editorial pass: Claire Yang (GitHub `clairezyang`).
 
 ## License
 
