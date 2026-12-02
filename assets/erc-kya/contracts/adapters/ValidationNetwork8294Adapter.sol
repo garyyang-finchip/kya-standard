@@ -111,6 +111,19 @@ contract ValidationNetwork8294Adapter {
     /// @dev The network verification profile this adapter accepts, pinned at construction.
     bytes32 public immutable expectedProfile;
 
+    /// @dev The longest an assertion from this adapter may outlive the network result it rests on,
+    ///      counted from the result's `lastUpdate` in the ERC-8004 Validation Registry. Pinned per
+    ///      instance: the scheme decides how long a network verdict stays a current conclusion, the
+    ///      relayer does not.
+    uint64 public immutable maxValidity;
+
+    /// @dev Evidence already turned into an assertion, keyed by `claimDigest`
+    ///      (`H(requestHash, responseHash, response)`): one aggregated network result backs at most
+    ///      one assertion, ever, so revoking that assertion is final for that evidence. Reissuing
+    ///      needs a NEW result (a new `responseHash`), which only the network can produce. Same
+    ///      discipline as the ERC-8299 adapter's consume-once and the registry's proof nullifiers.
+    mapping(bytes32 => bool) public consumed;
+
     bytes32 private constant SUBJECT_TYPE_ERC8004 = keccak256("erc8004");
 
     /// @notice The request completed but reported a different network than this adapter trusts.
@@ -131,6 +144,14 @@ contract ValidationNetwork8294Adapter {
     /// @notice The supplied ladder does not match the scheme's declared level set, is empty,
     ///         is not strictly increasing, or exceeds the ERC-8004 scale.
     error LadderMismatch(bytes32 schemeId, uint256 levelMask, uint256 thresholdsLength);
+    /// @notice This network result already backs an assertion (active, expired or revoked).
+    ///         Resubmitting it cannot restore or duplicate a conclusion.
+    error EvidenceAlreadyConsumed(bytes32 claimDigest);
+    /// @notice `expiresAt` is 0 (never) or later than the result's `lastUpdate + maxValidity`.
+    ///         The caller does not choose how long the evidence stays current.
+    error ExpiryOutOfBounds(uint64 expiresAt, uint256 latestAllowed);
+    /// @notice Constructed with a zero maximum validity, which would make every issue fail.
+    error InvalidMaxValidity();
 
     event AssertionIssuedFromNetwork(
         bytes32 indexed assertionId,
@@ -149,9 +170,12 @@ contract ValidationNetwork8294Adapter {
         uint16 requiredValidators_,
         bytes32 expectedProfile_,
         bytes32 schemeId_,
-        uint8[] memory thresholds_
+        uint8[] memory thresholds_,
+        uint64 maxValidity_
     ) {
+        if (maxValidity_ == 0) revert InvalidMaxValidity();
         kya = IKYARegistry(kya_);
+        maxValidity = maxValidity_;
         validationRegistry = IERC8004ValidationStatus(validationRegistry_);
         network = IValidationNetwork8294(network_);
         subjectChainId = subjectChainId_;
@@ -226,13 +250,23 @@ contract ValidationNetwork8294Adapter {
     function _requireMatchingResult(bytes32 requestHash, uint256 assertedAgentId)
         private
         view
-        returns (uint8 response, bytes32 responseHash)
+        returns (uint8 response, bytes32 responseHash, uint256 lastUpdate)
     {
-        (address reported, uint256 reportedAgentId, uint8 response_, bytes32 responseHash_,,) =
+        (address reported, uint256 reportedAgentId, uint8 response_, bytes32 responseHash_,, uint256 lastUpdate_) =
             validationRegistry.getValidationStatus(requestHash);
         if (reported != address(network)) revert NotExpectedNetwork(reported, address(network));
         if (reportedAgentId != assertedAgentId) revert SubjectMismatch(reportedAgentId, assertedAgentId);
-        return (response_, responseHash_);
+        return (response_, responseHash_, lastUpdate_);
+    }
+
+    /// @dev Bounded lifetime: never "no expiry", never longer than the scheme's validity counted
+    ///      from when the Validation Registry recorded the result. A stale result therefore cannot
+    ///      be issued at all, because its latest allowed expiry is already past and the registry
+    ///      refuses it. `lastUpdate` is written by the Validation Registry from `block.timestamp`,
+    ///      so, unlike a signed attestation's own timestamp, it cannot lie in the future.
+    function _checkExpiry(uint64 expiresAt, uint256 lastUpdate) private view {
+        uint256 latest = lastUpdate + maxValidity;
+        if (expiresAt == 0 || expiresAt > latest) revert ExpiryOutOfBounds(expiresAt, latest);
     }
 
     /// @dev Source provenance, retained: everything needed to re-derive this conclusion from
@@ -262,7 +296,9 @@ contract ValidationNetwork8294Adapter {
     /// @notice Issue a KYA assertion from a completed ERC-8294 validation run, under the
     ///         scheme this adapter is bound to.
     /// @dev Reverts rather than issuing when the run did not complete or missed quorum. The
-    ///      recorded issuer is this adapter.
+    ///      recorded issuer is this adapter. One aggregated result backs at most one assertion
+    ///      (`consumed`), and `expiresAt` must be non-zero and no later than the result's
+    ///      `lastUpdate + maxValidity`.
     ///
     ///      `claimDigest` commits to (requestHash, responseHash, response). Every one of those
     ///      values is already public in the ERC-8004 Validation Registry, so the commitment
@@ -286,12 +322,18 @@ contract ValidationNetwork8294Adapter {
         bytes32 evidenceHash;
         {
             validators = _requireCompleted(requestHash);
-            (uint8 response, bytes32 responseHash) =
+            (uint8 response, bytes32 responseHash, uint256 lastUpdate) =
                 _requireMatchingResult(requestHash, _requireSubject(subject));
             level = _level(response);
+            _checkExpiry(expiresAt, lastUpdate);
             claimDigest = keccak256(abi.encode(requestHash, responseHash, response));
             evidenceHash = _evidenceHash(requestHash, responseHash, validators, response);
         }
+        // Consume-once, last of the checks so every other refusal reports its own reason, and
+        // marked before the external call. A replay of a result whose assertion was revoked must
+        // not bring the conclusion back; a reverted attempt consumes nothing.
+        if (consumed[claimDigest]) revert EvidenceAlreadyConsumed(claimDigest);
+        consumed[claimDigest] = true;
 
         assertionId =
             kya.attest(subject, schemeId, level, claimDigest, expiresAt, evidenceURI, evidenceHash);

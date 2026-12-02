@@ -32,6 +32,15 @@
 //       that the registry refuses an attestation under (per-bit) and that the adapter refuses to
 //       bind to (contiguous 0..n), both keyed off `resultDomain`'s one committed value
 //   R   the adapter refuses once the network moves its verification profile
+//   L1  lifecycle (the revoke-and-resubmit sequence pipavlo82 reported on the ERC-8299 adapter,
+//       kya-standard#3, reproduced here): issue, revoke, resubmit the same completed run ->
+//       refused, level stays 0. A revocation is final for that evidence
+//   L2  resubmitting while the first assertion is still active -> refused (no duplicate)
+//   L3  expiresAt = 0 ("never") is refused: the caller does not choose the lifetime
+//   L4  expiry is bounded by the result's lastUpdate + maxValidity: bound + 1 refuses, the bound
+//       issues
+//   L5  a stale result (older than maxValidity) cannot be issued at all; a NEW aggregate for the
+//       same request is new evidence and issues again
 //
 // Every case is mutation-checked by tools/mutate-composition.js: each guard is deleted in turn
 // and the case that claims to cover it must be the one that fails.
@@ -103,8 +112,9 @@ async function test(name, fn) {
   ]);
   const schemeId = reg.logs.find((l) => l.name === "SchemeRegistered").args.schemeId;
 
-  const adapterArgs = (sid, ladder) => [
-    kya.addr, validation.addr, network.addr, CHAIN_ID, identity.addr, REQUIRED_VALIDATORS, PROFILE, sid, ladder,
+  const MAX_VALIDITY = 90n * 24n * 3600n;   // how long a network verdict stays a current conclusion
+  const adapterArgs = (sid, ladder, maxValidity = MAX_VALIDITY) => [
+    kya.addr, validation.addr, network.addr, CHAIN_ID, identity.addr, REQUIRED_VALIDATORS, PROFILE, sid, ladder, maxValidity,
   ];
   const adapter = await h.deploy("ValidationNetwork8294Adapter", adapterArgs(schemeId, LADDER));
 
@@ -385,6 +395,7 @@ async function test(name, fn) {
       SI("ipfs://cat", ethers.id("cat"), 0, 0, ethers.ZeroAddress, ethers.ZeroHash, 1 /* CATEGORICAL */, 0b1110n),
     ]);
     await deployFails(adapterArgs(cat, [50, 70, 90]), "SchemeNotOrdered");
+    await deployFails(adapterArgs(schemeId, LADDER, 0n), "InvalidMaxValidity");   // every issue would fail
     // the pinned scheme is observable, and is the one every assertion above was issued under
     assert.equal(await adapter.call("schemeId", []), schemeId);
   });
@@ -444,6 +455,69 @@ async function test(name, fn) {
       kya.send("attest", [subj, schemeId, Number(n) + 1, d, expires, "ipfs://e", d], "relayer"),
       "KYA_LevelNotDeclared"
     );
+  });
+
+  // --- L1-L5 lifecycle ------------------------------------------------------
+  // One aggregated network result backs at most one assertion, ever, and the caller does not
+  // choose how long that assertion lives. Mirrors the ERC-8299 adapter (kya-standard#3, after
+  // pipavlo82's review) so the two adapters are one pattern. Each case isolates one guard; each
+  // guard has its own mutant.
+  const L_AGENT = (await identity.send("register", ["ipfs://agent-l.json"], "agentOwner")).result;
+  const lsubj = subject8004(CHAIN_ID, identity.addr, L_AGENT);
+  const issuedId = (r) => r.logs.find((l) => l.name === "AssertionIssuedFromNetwork").args.assertionId;
+  const level = async () => Number((await kya.call("resolve", [lsubj, schemeId, [adapter.addr]]))[0]);
+  const lastUpdateOf = async (rh) => BigInt((await validation.call("getValidationStatus", [rh]))[5]);
+
+  await test("L1 issue, revoke, resubmit the same completed run -> refused, level stays 0 (a revocation is final for that evidence)", async () => {
+    const rh = ethers.id("run-l1");
+    await runCompleted(rh, L_AGENT, 92, 7);
+    const id = issuedId(await adapter.send("issueFromValidation", [lsubj, rh, expires, "ipfs://l1"], "relayer"));
+    assert.equal(await level(), 3);
+    await kya.send("revoke", [id, 1], "deployer");            // the scheme controller revokes
+    assert.equal(await level(), 0, "revoked -> level 0");
+    await expectRevert(adapter.send("issueFromValidation", [lsubj, rh, expires, "ipfs://l1b"], "relayer"), "EvidenceAlreadyConsumed");
+    assert.equal(await level(), 0, "the replay must not bring the conclusion back");
+  });
+
+  await test("L2 resubmitting while the first assertion is still active -> refused (no duplicate assertion)", async () => {
+    const rh = ethers.id("run-l2");
+    await runCompleted(rh, L_AGENT, 92, 7);
+    await adapter.send("issueFromValidation", [lsubj, rh, expires, "ipfs://l2"], "relayer");
+    await expectRevert(adapter.send("issueFromValidation", [lsubj, rh, expires, "ipfs://l2b"], "stranger"), "EvidenceAlreadyConsumed");
+  });
+
+  await test("L3 expiresAt = 0 (never expires) is refused; the caller does not choose the lifetime", async () => {
+    const rh = ethers.id("run-l3");
+    await runCompleted(rh, L_AGENT, 92, 7);
+    await expectRevert(adapter.send("issueFromValidation", [lsubj, rh, 0n, "ipfs://l3"], "relayer"), "ExpiryOutOfBounds");
+  });
+
+  await test("L4 expiry is bounded by the result's lastUpdate + maxValidity: one second past refuses, exactly at the bound issues", async () => {
+    const rh = ethers.id("run-l4");
+    await runCompleted(rh, L_AGENT, 92, 7);
+    const bound = (await lastUpdateOf(rh)) + MAX_VALIDITY;
+    const e = await expectRevert(adapter.send("issueFromValidation", [lsubj, rh, bound + 1n, "ipfs://l4"], "relayer"), "ExpiryOutOfBounds");
+    assert.ok(String(e.reason).includes(`,${bound})`), "the refusal names the latest allowed expiry");
+    const r = await adapter.send("issueFromValidation", [lsubj, rh, bound, "ipfs://l4b"], "relayer");
+    assert.equal(BigInt((await kya.call("getAssertion", [issuedId(r)])).expiresAt), bound, "the boundary value is admitted and recorded");
+  });
+
+  await test("L5 a stale result cannot be issued at all; a new aggregate for the same request is new evidence and issues", async () => {
+    const rh = ethers.id("run-l5");
+    const firstHash = await runCompleted(rh, L_AGENT, 92, 7);
+    const latest = (await lastUpdateOf(rh)) + MAX_VALIDITY;
+    h.warp(Number(MAX_VALIDITY) + 1);                          // the result is now older than maxValidity
+    const late = BigInt(Number(h.timestamp) + 30 * 24 * 3600);
+    await expectRevert(adapter.send("issueFromValidation", [lsubj, rh, late, "ipfs://l5"], "relayer"), "ExpiryOutOfBounds");
+    await expectRevert(adapter.send("issueFromValidation", [lsubj, rh, latest, "ipfs://l5b"], "relayer"), "KYA_Expired");
+    // The network re-aggregates the same request: a new responseHash is new evidence, with its own
+    // lastUpdate, and issues; the old aggregate stays consumed-or-stale, the new one is current.
+    const secondHash = ethers.id(`aggregate:${rh}:again`);
+    await network.send("submitAggregate", [validation.addr, rh, 92, "ipfs://resp2", secondHash, "kya"]);
+    assert.notEqual(secondHash, firstHash);
+    const r = await adapter.send("issueFromValidation", [lsubj, rh, late, "ipfs://l5c"], "relayer");
+    assert.equal(Number((await kya.call("getAssertion", [issuedId(r)])).level), 3);
+    await expectRevert(adapter.send("issueFromValidation", [lsubj, rh, late, "ipfs://l5d"], "relayer"), "EvidenceAlreadyConsumed");
   });
 
   console.log(`\n${passed} passed\n`);

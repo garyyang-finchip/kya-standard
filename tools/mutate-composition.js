@@ -8,7 +8,8 @@
 // that dies is the one that claims to cover it. A mutant that kills everything is as
 // uninformative as one that kills nothing.
 //
-// Most mutants break an adapter guard. One (M13) breaks the KYA registry's level-declared guard,
+// Most mutants break an adapter guard (M14–M17 the lifecycle guards: consume-once and the bounded
+// expiry). One (M13) breaks the KYA registry's level-declared guard,
 // because the composition's correctness genuinely leans on it: C10 asserts the adapter's ladder
 // refusal and that registry refusal are the same rule, so the registry guard is in scope for the
 // composition's mutation check too. Each mutant therefore names the FILE it edits (default: the
@@ -126,6 +127,34 @@ const MUTANTS = [
     from: `        if ((levelMask >> level) & 1 == 0) revert KYA_LevelNotDeclared(schemeId, level);`,
     to: `        // MUTANT M13: level-declared guard deleted`,
   },
+  {
+    id: "M14",
+    what: "consume-once deleted (the same aggregated result can back a second assertion, e.g. after a revocation)",
+    expect: "L1",
+    from: `        if (consumed[claimDigest]) revert EvidenceAlreadyConsumed(claimDigest);`,
+    to: `        // MUTANT M14: consume-once deleted`,
+  },
+  {
+    id: "M15",
+    what: "consume-once records nothing (the mark is never written, so no replay is ever refused)",
+    expect: "L2",
+    from: `        consumed[claimDigest] = true;`,
+    to: `        // MUTANT M15: consumed mark not written`,
+  },
+  {
+    id: "M16",
+    what: "expiresAt = 0 (never) accepted again (the caller can issue an assertion without an expiry)",
+    expect: "L3",
+    from: `        if (expiresAt == 0 || expiresAt > latest) revert ExpiryOutOfBounds(expiresAt, latest);`,
+    to: `        if (expiresAt > latest) revert ExpiryOutOfBounds(expiresAt, latest); // MUTANT M16`,
+  },
+  {
+    id: "M17",
+    what: "lifetime bound dropped (expiresAt may exceed lastUpdate + maxValidity, and a stale result issues)",
+    expect: "L4",
+    from: `        if (expiresAt == 0 || expiresAt > latest) revert ExpiryOutOfBounds(expiresAt, latest);`,
+    to: `        if (expiresAt == 0) revert ExpiryOutOfBounds(expiresAt, latest); // MUTANT M17`,
+  },
 ];
 
 function run() {
@@ -140,7 +169,7 @@ function run() {
   } catch (e) {
     out = String(e.stdout || "");
   }
-  const failed = [...out.matchAll(/✗ (C\d+|R)\b/g)].map((m) => m[1]);
+  const failed = [...out.matchAll(/✗ (C\d+|L\d+|R)\b/g)].map((m) => m[1]);
   return { compiled: true, failed, out };
 }
 

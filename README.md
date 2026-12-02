@@ -31,6 +31,7 @@ assets/erc-kya/
     verifiers/Groth16KYAVerifierAdapter.sol   snarkjs-style Groth16 → IKYAVerifier (kya-public-v1, 15 signals incl. schemeId + admissionDomain, epoch window enforced on-chain)
     companions/ValidationRegistry8004.sol     spec-conforming ERC-8004 Validation Registry (canonical one not yet deployed)
     adapters/ValidationNetwork8294Adapter.sol ERC-8294 validation network → KYA assertion via the ATTESTED path (composition adapter; not shipped in the ERC assets)
+    adapters/WyriweAttestation8299Adapter.sol ERC-8299 (WYRIWE) signed input-provenance attestation → KYA assertion via the ATTESTED path (composition adapter; not shipped in the ERC assets)
     mocks/Mocks.sol                 test-only identity registry and verifiers
     mocks/MockValidationNetwork8294.sol       test-only ERC-8294 network surface
   schemas/                          kya-scheme / kya-policy / kya-discovery JSON Schemas
@@ -39,13 +40,15 @@ tools/compile.js                    solc-js build → build/artifacts.json
 tools/vectors.js                    regenerates vectors.json
 tools/prepare-pr.sh                 lays the files out as an ethereum/ERCs PR
 tools/mutate-composition.js         mutation harness for the ERC-8294 composition vectors (each guard deleted in turn; its named case must be the one that fails; one mutant covers the KYA registry's level-declared guard the composition leans on)
+tools/mutate-composition-8299.js    the same harness for the ERC-8299 composition vectors
 test/kya.test.js                    in-process EVM end-to-end suite (18 cases + 8 regression cases from the review thread (R1–R8), no RPC needed)
-test/composition-8294.test.js       ERC-8294 → KYA composition vectors (11 cases, mutation-checked 13/13)
+test/composition-8294.test.js       ERC-8294 → KYA composition vectors (16 cases incl. the L1–L5 lifecycle cases, mutation-checked 17/17)
+test/composition-8299.test.js       ERC-8299 → KYA composition vectors (16 cases incl. the L1–L6 lifecycle cases, mutation-checked 17/17)
 test/zk.test.js                     real Groth16 proof → Verifier.sol → adapter → KYARegistry, incl. adversarial + admission-domain cases (17 cases)
 companions/zk-kya-groth16/          EXPERIMENTAL reference ZK-KYA circuit (circom) + prover tooling + built keys
 scripts/deploy-sepolia.js           deploys the stack to Sepolia against the official ERC-8004 IdentityRegistry
 scripts/examples-sepolia.js         six worked examples on Sepolia (agent, schemes, attested, ZK, policy, bridge)
-docs/scheme-authoring-notes.md      guidance for scheme authors: evidence bounds the conclusion, provenance-committed vs consumption-bound, external-score ladders, claimDigest
+docs/scheme-authoring-notes.md      guidance for scheme authors: evidence bounds the conclusion, provenance-committed vs consumption-bound, external-score ladders, claimDigest, adapter lifecycle (consume once, bounded lifetime)
 ```
 
 ## Build & test
@@ -55,7 +58,9 @@ npm install
 node tools/compile.js        # solc 0.8.28, optimizer on, cancun
 node test/kya.test.js        # 26 end-to-end tests on an in-process EVM
 node test/composition-8294.test.js   # ERC-8294 → KYA composition vectors
-node tools/mutate-composition.js     # mutation check of the composition vectors
+node test/composition-8299.test.js   # ERC-8299 → KYA composition vectors
+node tools/mutate-composition.js     # mutation check of the ERC-8294 composition vectors
+node tools/mutate-composition-8299.js # mutation check of the ERC-8299 composition vectors
 node tools/vectors.js        # regenerate assets/erc-kya/vectors/vectors.json
 npm run test:zk              # ZK companion end-to-end with a real Groth16 proof (uses the shipped test zkey)
 ```
@@ -116,7 +121,8 @@ Ownership: the revision-6 bridge owner is a session-held throwaway key; the cont
 - **ERC-8004 Trustless Agents** — primary subject type and mirror target. No changes to 8004 contracts required.
 - **ERC-8143 Smart Credential Resolution** — a single-function credential fetch interface that mentions KYA and ZKPs; this ERC provides the scheme/level/admission/revocation semantics it lacks and can expose an 8143-style view (`getCredential("kya:"+schemeId)`).
 - **EAS and similar attestation services** — can serve as a storage layer beneath a KYA Registry; this ERC defines the agent-KYA semantic layer, not another generic attestation primitive.
-- **ERC-8294 Validation Network for ERC-8004** — composes through the ordinary ATTESTED path: an adapter reads a completed network run and calls `attest()`, so the adapter is the recorded issuer; an operational failure (pending, failed, below quorum) is refused rather than recorded as level 0; the response → level ladder is the scheme's, checked against `resultDomain`. Reference adapter under `contracts/adapters/`, vectors in `test/composition-8294.test.js`.
+- **ERC-8294 Validation Network for ERC-8004** — composes through the ordinary ATTESTED path: an adapter reads a completed network run and calls `attest()`, so the adapter is the recorded issuer; an operational failure (pending, failed, below quorum) is refused rather than recorded as level 0; the response → level ladder is the scheme's, checked against `resultDomain`; one aggregated result backs at most one assertion and the assertion's lifetime is bounded from the result's `lastUpdate`. Reference adapter under `contracts/adapters/`, vectors in `test/composition-8294.test.js`.
+- **ERC-8299 WYRIWE (input provenance for AI inference)** — composes the same way: an adapter verifies the EIP-712 attestation against one pinned attestor, binds it to the ERC-8004 subject and calls `attest()` with the scheme's single provenance-committed level (never level 0: a commitment either verifies or is absent); the conclusion is provenance-committed, not consumption-bound (`docs/scheme-authoring-notes.md` §2); each signed attestation is consumed once and the lifetime is bounded from its signed timestamp, which may not lie in the future. Adapter under `contracts/adapters/`, vectors in `test/composition-8299.test.js`.
 - **ERC-8338 (Token-Bound Executable Skills) and ERC-8414 (Token-Bound Task Tenders)** — both merged as drafts; informative use cases: skill sellers and task fulfillers present KYA assertions; task descriptors reference a `policyId`.
 
 ## Updating the published ERC
@@ -125,7 +131,8 @@ ERC-8419 is merged; changes go in as update pull requests against `ethereum/ERCs
 
 ## Contributors
 
-- ERC-8294 → KYA composition adapter, its test vectors and the mutation harness: TMerlini (GitHub `Echo-Merlini`), co-author of ERC-8294, via kya-standard pull request #1; reworked on merge to bind the adapter to one scheme and take the response ladder from the scheme's committed result domain. The composition case C10 and mutant M13 (`0b1011` gap scheme): pull request #2.
+- ERC-8294 → KYA composition adapter, its test vectors and the mutation harness: TMerlini (GitHub `Echo-Merlini`), co-author of ERC-8294, via kya-standard pull request #1; reworked on merge to bind the adapter to one scheme and take the response ladder from the scheme's committed result domain. The composition case C10 and mutant M13 (`0b1011` gap scheme): pull request #2. The ERC-8299 (WYRIWE) → KYA composition adapter, its vectors and mutation harness: pull request #3, including the consume-once and bounded-lifetime policy; re-authored on merge with the future-timestamp guard and the same policy applied to the ERC-8294 adapter.
+- Review of the ERC-8299 adapter's assertion lifecycle (the revoke-and-resubmit sequence and the caller-chosen expiry, pull request #3): pipavlo82.
 - Review-round coordination, Magicians thread replies and the ERC's editorial pass: Claire Yang (GitHub `clairezyang`).
 
 ## License
