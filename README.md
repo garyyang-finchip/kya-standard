@@ -131,7 +131,7 @@ ERC-8419 is merged; changes go in as update pull requests against `ethereum/ERCs
 
 ## Contributors
 
-- ERC-8294 → KYA composition adapter, its test vectors and the mutation harness: TMerlini (GitHub `Echo-Merlini`), co-author of ERC-8294, via kya-standard pull request #1; reworked on merge to bind the adapter to one scheme and take the response ladder from the scheme's committed result domain. The composition case C10 and mutant M13 (`0b1011` gap scheme): pull request #2. The ERC-8299 (WYRIWE) → KYA composition adapter, its vectors and mutation harness: pull request #3, including the consume-once and bounded-lifetime policy; re-authored on merge with the future-timestamp guard and the same policy applied to the ERC-8294 adapter.
+- ERC-8294 → KYA composition adapter, its test vectors and the mutation harness: TMerlini (GitHub `Echo-Merlini`), co-author of ERC-8294, via kya-standard pull request #1; reworked on merge to bind the adapter to one scheme and take the response ladder from the scheme's committed result domain. The composition case C10 and mutant M13 (`0b1011` gap scheme): pull request #2. The ERC-8299 (WYRIWE) → KYA composition adapter, its vectors and mutation harness: pull request #3 (taken in on main at c4d3d7a, since the branch could no longer merge cleanly), including the consume-once and bounded-lifetime policy; re-authored on merge with the future-timestamp guard and the same policy applied to the ERC-8294 adapter.
 - Review of the ERC-8299 adapter's assertion lifecycle (the revoke-and-resubmit sequence and the caller-chosen expiry, pull request #3): pipavlo82.
 - Review-round coordination, Magicians thread replies and the ERC's editorial pass: Claire Yang (GitHub `clairezyang`).
 
